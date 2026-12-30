@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>One Person Cut Maker</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0d0d12;color:#f2f2f7;font:15px/1.45 system-ui,sans-serif;padding:16px;max-width:860px;margin:auto}
+h1{font-size:26px;margin:6px 0}h2{font-size:17px;margin:0 0 10px}
+.card{background:#17171f;border:1px solid #2a2a36;border-radius:14px;padding:14px;margin:12px 0}
+button,select{font:inherit;border-radius:10px;border:1px solid #3a3a4a;background:#22222d;color:inherit;padding:10px 14px}
+button{cursor:pointer}button.go{background:#c6ff3d;color:#111;border:0;font-weight:700;width:100%;margin-top:10px}
+button:disabled{opacity:.4;cursor:default}
+input[type=file]{width:100%;padding:18px;border:2px dashed #444;border-radius:12px}
+.row{display:flex;gap:10px;flex-wrap:wrap}label{display:flex;flex-direction:column;gap:4px;flex:1;min-width:130px;color:#a9a9b8;font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:10px}
+.tile{background:#22222d;border:2px solid transparent;border-radius:12px;padding:6px;cursor:pointer;text-align:center;font-size:12px}
+.tile.on{border-color:#c6ff3d}.tile img{width:100%;border-radius:8px;display:block}
+progress{width:100%;accent-color:#c6ff3d}#status{color:#a9a9b8;min-height:20px}
+#view{display:block;max-width:100%;max-height:60vh;margin:10px auto;background:#000;border-radius:10px}
+a{color:#c6ff3d}[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>🎬 One Person Cut Maker</h1>
+<div>Your videos stay on your device. Nothing gets uploaded.</div>
+
+<div class="card"><h2>1. Drop your videos</h2>
+<input type="file" id="files" accept="video/*" multiple>
+<div class="row" style="margin-top:10px">
+<label>Scan detail<select id="step"><option value="0.5">Fast</option><option value="0.25" selected>Normal</option><option value="0.15">Detailed (slow)</option></select></label>
+</div>
+<label style="margin-top:10px">Optional: a clear photo of your person, to auto-pick them<input type="file" id="ref" accept="image/*"></label>
+<button class="go" id="scanBtn" disabled>Scan videos</button></div>
+
+<progress id="bar" value="0" max="1" hidden></progress><div id="status"></div>
+
+<div class="card" id="peopleCard" hidden><h2>2. Who do you want?</h2>
+<div>Tap their face. If they show up twice (different hair or lighting), tap both.</div>
+<div class="grid" id="people" style="margin-top:10px"></div></div>
+
+<div class="card" id="optCard" hidden><h2>3. Video settings</h2>
+<div>Ratios (pick as many as you want):</div>
+<div class="row" id="ratios" style="margin:8px 0">
+<span><input type="checkbox" value="9:16" checked> 9:16</span><span><input type="checkbox" value="16:9"> 16:9</span><span><input type="checkbox" value="1:1"> 1:1</span><span><input type="checkbox" value="4:5"> 4:5</span><span><input type="checkbox" value="4:3"> 4:3</span></div>
+<div class="row">
+<label>Zoom on them<select id="zoom"><option value="0">Wide</option><option value="5" selected>Medium</option><option value="3">Tight (hides others best)</option></select></label>
+<label>Quality<select id="res"><option value="1080">1080p</option><option value="720" selected>720p (smoother)</option></select></label>
+<label>Sound<select id="sound"><option value="1">Keep original</option><option value="0">Mute</option></select></label>
+<label>Name (for the file)<input id="who" placeholder="e.g. WUMUTI" style="font:inherit;padding:10px;border-radius:10px;border:1px solid #3a3a4a;background:#22222d;color:inherit;width:100%"></label>
+</div>
+<button class="go" id="pickBtn">Find all their moments</button></div>
+
+<div class="card" id="clipCard" hidden><h2>4. Their splits</h2>
+<div>In video order. Tap any wrong one to drop it, ▶ to check.</div>
+<div class="grid" id="clips" style="margin-top:10px"></div>
+<canvas id="view" width="540" height="960" hidden></canvas>
+<button class="go" id="oneBtn">Make the video</button>
+<button class="go" id="zipBtn">Or download the splits (ZIP)</button>
+<button id="stopBtn" style="width:100%;margin-top:10px" hidden>Stop</button>
+<div id="out" style="margin-top:10px"></div></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.14/dist/face-api.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const MODELS='https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.14/model/';
+let videos=[],people=[],clips=[],modelsReady=false,busy=false,stop=false;
+
+const status=(t,p)=>{$('status').textContent=t;$('bar').hidden=p===undefined;if(p!==undefined)$('bar').value=p};
+const canvas=(w,h)=>Object.assign(document.createElement('canvas'),{width:w,height:h});
+
+function once(el,ev){return new Promise((ok,no)=>{
+  const done=e=>{clearTimeout(t);el.removeEventListener(ev,done);el.removeEventListener('error',done);e&&e.type===ev?ok():no(new Error('Could not read this video. Try an MP4 (H.264).'))};
+  const t=setTimeout(()=>done(),20000);el.addEventListener(ev,done);el.addEventListener('error',done)})}
+async function seek(v,t){t=Math.min(Math.max(t,0),v.duration-0.05);if(Math.abs(v.currentTime-t)<0.001&&v.readyState>=2)return;const p=once(v,'seeked');v.currentTime=t;await p}
+
+$('files').onchange=()=>{$('scanBtn').disabled=!$('files').files.length;['peopleCard','optCard','clipCard'].forEach(i=>$(i).hidden=true);people=[];clips=[]};
+
+// small grayscale frame, used to find cuts and motion
+const sigC=canvas(32,18),sigX=sigC.getContext('2d',{willReadFrequently:true});
+function signature(v){sigX.drawImage(v,0,0,32,18);const d=sigX.getImageData(0,0,32,18).data,s=new Float32Array(576);for(let i=0;i<576;i++)s[i]=(d[i*4]+d[i*4+1]+d[i*4+2])/3;return s}
+const diff=(a,b)=>a.reduce((n,x,i)=>n+Math.abs(x-b[i]),0)/a.length;
+
+function sharpness(c){const x=c.getContext('2d'),w=c.width,h=c.height,d=x.getImageData(0,0,w,h).data;let s=0,s2=0,n=0;
+  const g=i=>d[i*4+1];
+  for(let y=1;y<h-1;y+=2)for(let X=1;X<w-1;X+=2){const i=y*w+X,l=4*g(i)-g(i-1)-g(i+1)-g(i-w)-g(i+w);s+=l;s2+=l*l;n++}
+  return s2/n-(s/n)**2}
+
+function addFace(face,thumb,q){
+  let best=null,bd=0.52;
+  for(const p of people){const d=faceapi.euclideanDistance(p.center,face.descriptor);if(d<bd){bd=d;best=p}}
+  if(!best){best={center:Float32Array.from(face.descriptor),n:0,q:-1,on:false};people.push(best)}
+  best.n++;best.center.forEach((x,i)=>best.center[i]=x+(face.descriptor[i]-x)/best.n);
+  if(q>best.q){best.q=q;best.thumb=thumb()}
+  return best}
+
+$('scanBtn').onclick=async()=>{
+  if(busy)return;busy=true;$('scanBtn').disabled=true;people=[];clips=[];videos=[];document.querySelectorAll('video.src').forEach(v=>v.remove());
+  ['peopleCard','optCard','clipCard'].forEach(i=>$(i).hidden=true);
+  try{
+    if(!window.faceapi)throw new Error('Face tool did not load. Check your internet and reload.');
+    if(!modelsReady){status('Loading face tools…',0);
+      await faceapi.nets.ssdMobilenetv1.loadFromUri(MODELS);await faceapi.nets.faceLandmark68Net.loadFromUri(MODELS);await faceapi.nets.faceRecognitionNet.loadFromUri(MODELS);modelsReady=true}
+    const files=[...$('files').files],step=+$('step').value;
+    for(let k=0;k<files.length;k++){
+      const file=files[k],v=document.createElement('video');
+      v.muted=true;v.playsInline=true;v.preload='auto';
+      v.setAttribute('playsinline','');v.className='src';v.style.cssText='position:fixed;left:0;bottom:0;width:2px;height:2px;opacity:.01;pointer-events:none';document.body.appendChild(v);
+      const ready=once(v,'loadeddata');v.src=URL.createObjectURL(file);v.load();v.play().catch(()=>{});await ready;v.pause();
+      if(!isFinite(v.duration))throw new Error(file.name+' has no readable length. Convert it to MP4 first.');
+      const vid={v,name:file.name,samples:[]};videos.push(vid);
+      const sc=Math.min(1,640/v.videoWidth),f=canvas(Math.round(v.videoWidth*sc),Math.round(v.videoHeight*sc)),fx=f.getContext('2d',{willReadFrequently:true});
+      let prev=null;
+      for(let t=0.05;t<v.duration;t+=step){
+        await seek(v,t);fx.drawImage(v,0,0,f.width,f.height);
+        const sig=signature(v),motion=prev?diff(prev,sig):0;prev=sig;
+        const s={t,sig,motion,cut:motion>28,sharp:sharpness(f),faces:[]};
+        const found=await faceapi.detectAllFaces(f,new faceapi.SsdMobilenetv1Options({minConfidence:0.5})).withFaceLandmarks().withFaceDescriptors();
+        for(const face of found){
+          const b=face.detection.box;if(b.width<28)continue;
+          const size=b.width/f.width,q=face.detection.score*Math.min(size*4,1)*Math.min(s.sharp/200+0.3,1);
+          const person=addFace(face,()=>{const c=canvas(160,160),side=Math.max(b.width,b.height)*1.5;
+            c.getContext('2d').drawImage(f,b.x+b.width/2-side/2,b.y+b.height/2-side/2,side,side,0,0,160,160);return c.toDataURL('image/jpeg',0.85)},q);
+          s.faces.push({person,x:(b.x+b.width/2)/f.width,y:(b.y+b.height/2)/f.height,size,score:face.detection.score})}
+        vid.samples.push(s);
+        status(`Scanning ${file.name} (${k+1}/${files.length})`,t/v.duration);
+      }
+    }
+    let want=null;const ref=$('ref').files[0];
+    if(ref){const img=await faceapi.bufferToImage(ref);
+      const r=await faceapi.detectSingleFace(img).withFaceLandmarks().withFaceDescriptor();
+      if(r){let bd=0.55;for(const p of people){const d=faceapi.euclideanDistance(p.center,r.descriptor);if(d<bd){bd=d;want=p}}}}
+    showPeople(want);status(ref&&!want?'Scan done. Could not match the photo, so tap their face.':'Scan done. Check the right face is picked.');
+  }catch(e){status('⚠️ '+e.message)}
+  busy=false;$('scanBtn').disabled=false};
+
+function showPeople(want){
+  const box=$('people');box.innerHTML='';
+  const list=people.filter(p=>p.n>=2||p===want).sort((a,b)=>(b===want)-(a===want)||b.n-a.n).slice(0,40);
+  if(!list.length){box.textContent='No clear faces found. Try Detailed scan or a clearer video.';return}
+  list.forEach((p,i)=>{const d=document.createElement('div');p.on=p===want;d.className='tile'+(p.on?' on':'');
+    d.innerHTML=`<img src="${p.thumb}" alt="person ${i+1}">${p.n} hits`;
+    d.onclick=()=>{p.on=!p.on;d.classList.toggle('on',p.on);$('clipCard').hidden=true};box.appendChild(d)});
+  $('peopleCard').hidden=$('optCard').hidden=false}
+
+// narrow down where a hard cut happens between two samples
+async function findCut(v,a,b,sigA){for(let i=0;i<4;i++){const m=(a+b)/2;await seek(v,m);diff(sigA,signature(v))>28?b=m:a=m}return[a,b]}
+
+$('pickBtn').onclick=async()=>{
+  if(busy)return;
+  const chosen=new Set(people.filter(p=>p.on));
+  if(!chosen.size){status('Tap a face first.');return}
+  busy=true;status('Finding their moments…');
+  try{
+    const step=+$('step').value;clips=[];
+    for(const vid of videos){
+      const S=vid.samples,v=vid.v;
+      let w=[];
+      const flush=async()=>{if(!w.length)return;
+        const first=w[0].s,last=w[w.length-1].s,i=S.indexOf(first),j=S.indexOf(last);
+        let start=first.t,end=Math.min(last.t+step*0.5,v.duration-0.05);
+        if(i>0&&first.cut)start=(await findCut(v,S[i-1].t,first.t,S[i-1].sig))[1];
+        if(j+1<S.length&&S[j+1].cut)end=(await findCut(v,last.t,S[j+1].t,last.sig))[0];
+        if(end-start>0.2){
+          await seek(v,(start+end)/2);
+          const t=canvas(240,Math.round(240*v.videoHeight/v.videoWidth));t.getContext('2d').drawImage(v,0,0,t.width,t.height);
+          clips.push({vid,w,start,end,on:true,thumb:t.toDataURL('image/jpeg',0.8)})}
+        w=[]};
+      for(const s of S){
+        if(s.cut)await flush();
+        const hit=s.faces.filter(f=>chosen.has(f.person)).sort((a,b)=>b.size-a.size)[0];
+        if(hit){w.push({s,hit});continue}
+        // allow one missed frame in the same shot (blink, head turn) if nobody else is there
+        if(w.length&&(s.faces.length||s.t-w[w.length-1].s.t>step*1.5))await flush();
+      }
+      await flush();
+    }
+    showClips();const secs=clips.reduce((n,c)=>n+c.end-c.start,0);
+    status(clips.length?`Found ${clips.length} splits, ${secs.toFixed(0)} seconds total.`:'No moments found. Try Detailed scan.');
+  }catch(e){status('⚠️ '+e.message)}
+  busy=false};
+
+function showClips(){
+  const box=$('clips');box.innerHTML='';$('out').innerHTML='';
+  clips.forEach((c,i)=>{const d=document.createElement('div');d.className='tile on';
+    d.innerHTML=`<img src="${c.thumb}" alt="clip ${i+1}">#${i+1} · ${(c.end-c.start).toFixed(1)}s<br><button>▶</button>`;
+    d.onclick=()=>{c.on=!c.on;d.classList.toggle('on',c.on)};
+    d.querySelector('button').onclick=e=>{e.stopPropagation();run([c],'preview')};box.appendChild(d)});
+  $('clipCard').hidden=!clips.length}
+
+function outSize(r){const[a,b]=r.split(':').map(Number),short=+$('res').value,even=n=>Math.round(n/2)*2;
+  return a>=b?[even(short*a/b),short]:[short,even(short*b/a)]}
+const ratios=()=>[...document.querySelectorAll('#ratios input:checked')].map(i=>i.value);
+
+function facePos(c,t){const pts=c.w.map(x=>({t:x.s.t,x:x.hit.x,y:x.hit.y,size:x.hit.size}));
+  let a=pts[0],b=pts[pts.length-1];
+  for(const p of pts){if(p.t<=t)a=p;if(p.t>=t){b=p;break}}
+  const k=b.t>a.t?Math.min(Math.max((t-a.t)/(b.t-a.t),0),1):0,mix=n=>a[n]+(b[n]-a[n])*k;
+  return{x:mix('x'),y:mix('y'),size:mix('size')}}
+
+function draw(x,c,W,H){
+  const v=c.vid.v,vw=v.videoWidth,vh=v.videoHeight,p=facePos(c,v.currentTime),z=+$('zoom').value;
+  let sh=Math.min(vh,vw*H/W);
+  if(z)sh=Math.min(sh,Math.max(p.size*vw*z,vh*0.3));
+  const sw=sh*W/H;
+  const sx=Math.min(Math.max(p.x*vw-sw/2,0),vw-sw),sy=Math.min(Math.max(p.y*vh-sh*0.4,0),vh-sh);
+  x.drawImage(v,sx,sy,sw,sh,0,0,W,H)}
+
+let ac;
+function audioFor(vid){
+  if(!vid.node){vid.node=ac.createMediaElementSource(vid.v);vid.gain=ac.createGain();vid.node.connect(vid.gain)}
+  return vid.gain}
+
+// plays the clips in real time onto the canvas, and records them unless previewing
+async function run(list,mode){
+  if(busy||!list.length)return;
+  const picked=ratios();if(!picked.length){status('Tick at least one ratio.');return}
+  busy=true;stop=false;
+  ac=ac||new AudioContext();ac.resume();
+  new Set(list.map(c=>c.vid.v)).forEach(v=>{v.muted=false;const p=v.play();v.pause();p?.catch(()=>{})});
+  $('out').innerHTML=mode==='preview'?$('out').innerHTML:'';
+  const view=$('view');view.hidden=false;
+  const x=view.getContext('2d'),sound=$('sound').value==='1';
+  $('stopBtn').hidden=false;view.scrollIntoView({block:'nearest'});
+  let rec,parts,dest,lock,results,W,H;
+  try{
+    await ac.resume();
+    try{lock=await navigator.wakeLock?.request('screen')}catch(e){}
+    const type=['video/mp4;codecs=avc1.64002a,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm'].find(t=>window.MediaRecorder&&MediaRecorder.isTypeSupported(t));
+    if(mode!=='preview'&&!type)throw new Error('This browser cannot record video. Use Chrome.');
+    const ext=type&&type.includes('mp4')?'mp4':'webm';
+    const start=()=>{dest=ac.createMediaStreamDestination();
+      const stream=view.captureStream(30);if(sound)stream.addTrack(dest.stream.getAudioTracks()[0]);
+      parts=[];rec=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:W*H*5});
+      rec.ondataavailable=e=>parts.push(e.data);rec.start();rec.pause()};
+    const finish=async()=>{const p=new Promise(r=>rec.onstop=r);rec.stop();await p;results.push(new Blob(parts,{type}));rec=null};
+    for(const ratio of mode==='preview'?picked.slice(0,1):picked){
+    if(stop)break;
+    [W,H]=outSize(ratio);view.width=W;view.height=H;results=[];
+    if(mode==='one')start();
+    for(let i=0;i<list.length&&!stop;i++){
+      const c=list[i],v=c.vid.v;
+      status(mode==='preview'?'Previewing…':`Making ${ratio}: split ${i+1}/${list.length}. Keep this tab open.`,i/list.length);
+      await seek(v,c.start);draw(x,c,W,H);
+      if(mode==='zip')start();
+      const gain=audioFor(c.vid),target=mode==='preview'?ac.destination:dest;
+      gain.disconnect();if(sound)gain.connect(target);v.muted=!sound;
+      await v.play();if(rec)rec.resume();
+      await new Promise(done=>{const tick=()=>{if(stop||v.ended||v.currentTime>=c.end)return done();draw(x,c,W,H);requestAnimationFrame(tick)};tick()});
+      v.pause();if(rec)rec.pause();gain.disconnect();
+      if(mode==='zip')await finish();
+    }
+    if(mode==='one')await finish();
+    if(mode!=='preview'&&!stop){
+      const base=($('who').value.trim().replace(/[^\p{L}\p{N} _-]/gu,'')||'my-person')+'-'+ratio.replace(':','x');
+      let blob=results[0],name=`${base}.${ext}`;
+      if(mode==='zip'){const zip=new JSZip();results.forEach((b,i)=>zip.file(`clip-${String(i+1).padStart(2,'0')}.${ext}`,b));
+        status('Zipping…');blob=await zip.generateAsync({type:'blob'});name=base+'-splits.zip'}
+      const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.textContent=`⬇️ Download ${name} (${(blob.size/1e6).toFixed(1)} MB)`;
+      a.style.display='block';$('out').appendChild(a);a.click();
+    }
+    }
+    status(stop?'Stopped.':'Done.');
+  }catch(e){if(rec&&rec.state!=='inactive')rec.stop();status('⚠️ '+e.message)}
+  lock?.release();$('stopBtn').hidden=true;busy=false}
+
+$('zipBtn').onclick=()=>run(clips.filter(c=>c.on),'zip');
+$('oneBtn').onclick=()=>run(clips.filter(c=>c.on),'one');
+$('stopBtn').onclick=()=>stop=true;
+if(/iPhone|iPad|iPod/.test(navigator.userAgent))$('step').value='0.5';
+</script>
+</body>
+</html>
